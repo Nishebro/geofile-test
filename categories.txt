@@ -1,0 +1,10 @@
+# Categories used for geosite.dat filtering and Happ DirectSites
+x5
+yandex
+mailru
+avito
+wildberries
+ozon
+private
+category-speedtest
+category-ip-geo-detect
