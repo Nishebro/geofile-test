@@ -146,9 +146,10 @@ jobs:
         run: |
           python - <<'PY'
           import hashlib
+          import json
           import os
           from pathlib import Path
-
+          
           def read_categories(filename):
               path = Path(filename)
               if not path.is_file() or path.stat().st_size == 0:
@@ -169,7 +170,7 @@ jobs:
               if not result:
                   raise RuntimeError(f"No categories configured in {filename}")
               return result
-
+          
           def read_varint(data, pos):
               value = 0
               shift = 0
@@ -184,7 +185,7 @@ jobs:
                   shift += 7
                   if shift >= 70:
                       raise ValueError("Invalid varint: too many bytes")
-
+          
           def extract_category(message):
               pos = 0
               while pos < len(message):
@@ -215,7 +216,7 @@ jobs:
                   if pos > len(message):
                       raise ValueError("Protobuf field extends beyond message")
               return None
-
+          
           def filter_dat(data, categories):
               output = bytearray()
               pos = 0
@@ -240,7 +241,7 @@ jobs:
               if not output:
                   raise RuntimeError("Filtering produced an empty file; check categories and source")
               return bytes(output), kept, found_categories
-
+          
           def download(url):
               if not url:
                   raise RuntimeError("Missing pinned upstream download URL")
@@ -253,18 +254,18 @@ jobs:
               if not data:
                   raise RuntimeError(f"Downloaded source is empty: {url}")
               return data
-
+          
           def write_checksum(filename):
               path = Path(filename)
               digest = hashlib.sha256(path.read_bytes()).hexdigest()
               Path(filename + ".sha256sum").write_text(
                   f"{digest}  {filename}\n", encoding="ascii"
               )
-
+          
           configured_geosite_categories = read_categories("categories.txt")
           geosite_categories = set(configured_geosite_categories) | {"cn"}
           geoip_categories = {"private", "cn"}
-
+          
           build_report = {}
           sources = {
               "geosite": (os.environ["GEOSITE_URL"], geosite_categories),
@@ -274,7 +275,7 @@ jobs:
               print(f"Downloading pinned {kind} source: {url}")
               source = download(url)
               filtered, count, found = filter_dat(source, categories)
-
+          
               required = {"cn"} if kind == "geosite" else {"private", "cn"}
               missing_required = sorted(required - found)
               if missing_required:
@@ -282,11 +283,11 @@ jobs:
                       f"Required {kind} categories missing from upstream DAT: "
                       + ", ".join(missing_required)
                   )
-
+          
               filename = f"{kind}.dat"
               Path(filename).write_bytes(filtered)
               write_checksum(filename)
-
+          
               if kind == "geosite":
                   found_configured = [
                       category for category in configured_geosite_categories
@@ -300,9 +301,9 @@ jobs:
                       "found_categories": found_configured,
                       "missing_categories": missing_configured,
                   }
-
+          
               print(f"{filename}: kept {count} records ({len(source)} -> {len(filtered)} bytes)")
-
+          
           Path("geosite-filter-report.json").write_text(
               json.dumps(build_report, ensure_ascii=False, indent=2) + "\n",
               encoding="utf-8"
