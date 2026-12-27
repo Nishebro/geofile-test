@@ -220,6 +220,7 @@ jobs:
               output = bytearray()
               pos = 0
               kept = 0
+              found_categories = set()
               while pos < len(data):
                   start = pos
                   key, pos = read_varint(data, pos)
@@ -234,9 +235,11 @@ jobs:
                   if category in categories:
                       output.extend(data[start:pos])
                       kept += 1
+                      if category is not None:
+                          found_categories.add(category)
               if not output:
                   raise RuntimeError("Filtering produced an empty file; check categories and source")
-              return bytes(output), kept
+              return bytes(output), kept, found_categories
 
           def download(url):
               if not url:
@@ -258,8 +261,11 @@ jobs:
                   f"{digest}  {filename}\n", encoding="ascii"
               )
 
-          geosite_categories = set(read_categories("categories.txt")) | {"cn"}
+          configured_geosite_categories = read_categories("categories.txt")
+          geosite_categories = set(configured_geosite_categories) | {"cn"}
           geoip_categories = {"private", "cn"}
+
+          build_report = {}
           sources = {
               "geosite": (os.environ["GEOSITE_URL"], geosite_categories),
               "geoip": (os.environ["GEOIP_URL"], geoip_categories),
@@ -267,11 +273,40 @@ jobs:
           for kind, (url, categories) in sources.items():
               print(f"Downloading pinned {kind} source: {url}")
               source = download(url)
-              filtered, count = filter_dat(source, categories)
+              filtered, count, found = filter_dat(source, categories)
+
+              required = {"cn"} if kind == "geosite" else {"private", "cn"}
+              missing_required = sorted(required - found)
+              if missing_required:
+                  raise RuntimeError(
+                      f"Required {kind} categories missing from upstream DAT: "
+                      + ", ".join(missing_required)
+                  )
+
               filename = f"{kind}.dat"
               Path(filename).write_bytes(filtered)
               write_checksum(filename)
+
+              if kind == "geosite":
+                  found_configured = [
+                      category for category in configured_geosite_categories
+                      if category in found
+                  ]
+                  missing_configured = [
+                      category for category in configured_geosite_categories
+                      if category not in found
+                  ]
+                  build_report = {
+                      "found_categories": found_configured,
+                      "missing_categories": missing_configured,
+                  }
+
               print(f"{filename}: kept {count} records ({len(source)} -> {len(filtered)} bytes)")
+
+          Path("geosite-filter-report.json").write_text(
+              json.dumps(build_report, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8"
+          )
           PY
 
       - name: Verify geofiles and checksums
@@ -304,6 +339,7 @@ jobs:
           required_files = (
               "geosite.dat", "geoip.dat", "geosite.dat.sha256sum",
               "geoip.dat.sha256sum", "happ-config.json", "categories.txt",
+              "geosite-filter-report.json",
           )
           for filename in required_files:
               path = Path(filename)
@@ -335,19 +371,24 @@ jobs:
               if config.get(key) != placeholder:
                   raise ValueError(f"{key} in happ-config.json must be exactly {placeholder}")
 
+          report_path = Path("geosite-filter-report.json")
+          if not report_path.is_file() or report_path.stat().st_size == 0:
+              raise RuntimeError("Missing geosite-filter-report.json")
+          report = json.loads(report_path.read_text(encoding="utf-8"))
+          found_categories = report.get("found_categories")
+          missing_categories = report.get("missing_categories")
+          if not isinstance(found_categories, list) or not isinstance(missing_categories, list):
+              raise RuntimeError("Invalid geosite filter report")
+
+          # Only categories that actually made it into geosite.dat may be routed.
           direct_categories = []
           seen = set()
-          for raw in Path("categories.txt").read_text(encoding="utf-8").splitlines():
-              category = raw.strip().lower()
-              if not category or category.startswith("#"):
+          for raw in found_categories:
+              category = str(raw).strip().lower()
+              if not category or category == "cn" or category in seen:
                   continue
-              if category == "cn":
-                  raise ValueError("cn is reserved for DAT files and cannot be routed in Happ")
-              if category not in seen:
-                  direct_categories.append(f"geosite:{category}")
-                  seen.add(category)
-          if not direct_categories:
-              raise RuntimeError("categories.txt produced an empty DirectSites list")
+              direct_categories.append(f"geosite:{category}")
+              seen.add(category)
 
           last_updated = str(int(datetime.now(timezone.utc).timestamp()))
           config["Geoipurl"] = f"{release_base}/geoip.dat"
@@ -385,7 +426,7 @@ jobs:
           if parsed.get("LastUpdated") != last_updated:
               raise RuntimeError("LastUpdated was not set correctly")
           if parsed.get("DirectSites") != direct_categories:
-              raise RuntimeError("DirectSites does not match categories.txt")
+              raise RuntimeError("DirectSites does not match categories found in geosite.dat")
           if "geosite:cn" in parsed["DirectSites"] or "geoip:cn" in parsed["DirectIp"]:
               raise RuntimeError("cn leaked into Happ routing rules")
 
@@ -424,6 +465,67 @@ jobs:
           print("All six release assets passed pre-publication checks.")
           PY
 
+      - name: Prepare GitHub Release description
+        id: release_notes
+        if: steps.change_check.outputs.changed == 'true'
+        shell: bash
+        env:
+          GEOSITE_TAG: ${{ steps.change_check.outputs.geosite_tag }}
+          GEOIP_TAG: ${{ steps.change_check.outputs.geoip_tag }}
+          GEOSITE_RELEASE_URL: ${{ steps.change_check.outputs.geosite_release_url }}
+          GEOIP_RELEASE_URL: ${{ steps.change_check.outputs.geoip_release_url }}
+          LAST_UPDATED: ${{ steps.happ_config.outputs.last_updated }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          report = json.loads(Path("geosite-filter-report.json").read_text(encoding="utf-8"))
+          missing = report.get("missing_categories", [])
+          lines = [
+              "## Источники",
+              "",
+              f"- [Loyalsoldier/domain-list-custom {os.environ['GEOSITE_TAG']}]({os.environ['GEOSITE_RELEASE_URL']}) — источник `geosite.dat`.",
+              f"- [Loyalsoldier/geoip {os.environ['GEOIP_TAG']}]({os.environ['GEOIP_RELEASE_URL']}) — источник `geoip.dat`.",
+              "",
+              "## Фильтрация DAT",
+              "",
+              "- `geosite.dat`: найденные категории из `categories.txt` и обязательная `cn`.",
+              "- `geoip.dat`: обязательные `private` и `cn`.",
+              "- Сопоставление категорий выполняется без учёта регистра.",
+              "- `cn` хранится только в DAT и не используется в правилах маршрутизации Happ.",
+              "",
+              "## Маршрутизация Happ",
+              "",
+              "- Профиль: **R.I.P. Whitelist**.",
+              "- Режим: глобальный прокси; DIRECT geosite-категории формируются только из категорий, фактически включённых в `geosite.dat`.",
+              "- DIRECT IP: `geoip:private`.",
+              "- PROXY/BLOCK: отдельные списки пусты; остальной трафик использует глобальный прокси.",
+              "- DNS: Remote DoH `8.8.8.8`; Domestic DoH `77.88.8.8`.",
+              f"- LastUpdated (UTC): `{os.environ['LAST_UPDATED']}`.",
+          ]
+          if missing:
+              lines.extend([
+                  "",
+                  "## Категории из categories.txt, не найденные в upstream geosite",
+                  "",
+              ])
+              lines.extend(f"- `{category}`" for category in missing)
+              lines.extend([
+                  "",
+                  "Эти категории не включены в `geosite.dat` и не добавлены в `DirectSites` Happ.",
+              ])
+
+          lines.extend([
+              "",
+              "Для автообновления Happ используй постоянный адрес:",
+              f"`https://github.com/{os.environ['REPOSITORY']}/releases/latest/download/happ.json`",
+          ])
+          Path("release-body.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+
       - name: Publish GitHub Release
         if: steps.change_check.outputs.changed == 'true'
         uses: softprops/action-gh-release@v2
@@ -432,29 +534,7 @@ jobs:
           name: GeoFiles ${{ steps.happ_config.outputs.release_tag }}
           target_commitish: ${{ github.sha }}
           make_latest: true
-          body: |
-            ## Источники
-
-            - [Loyalsoldier/domain-list-custom ${{ steps.change_check.outputs.geosite_tag }}](${{ steps.change_check.outputs.geosite_release_url }}) — источник `geosite.dat`.
-            - [Loyalsoldier/geoip ${{ steps.change_check.outputs.geoip_tag }}](${{ steps.change_check.outputs.geoip_release_url }}) — источник `geoip.dat`.
-
-            ## Фильтрация DAT
-
-            - `geosite.dat`: категории из `categories.txt` и обязательная `cn`.
-            - `geoip.dat`: обязательные `private` и `cn`.
-            - `cn` хранится только в DAT и не используется в правилах маршрутизации Happ.
-
-            ## Маршрутизация Happ
-
-            - Профиль: **R.I.P. Whitelist**.
-            - Режим: глобальный прокси; DIRECT geosite-категории генерируются из `categories.txt`.
-            - DIRECT IP: `geoip:private`.
-            - PROXY/BLOCK: отдельные списки пусты; остальной трафик использует глобальный прокси.
-            - DNS: Remote DoH `8.8.8.8`; Domestic DoH `77.88.8.8`.
-            - LastUpdated (UTC): `${{ steps.happ_config.outputs.last_updated }}`.
-
-            Для автообновления Happ используй постоянный адрес:
-            `https://github.com/${{ github.repository }}/releases/latest/download/happ.json`
+          body_path: release-body.md
           files: |
             geosite.dat
             geoip.dat
