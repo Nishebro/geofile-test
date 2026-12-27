@@ -1,0 +1,480 @@
+name: Build geo files
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "30 22 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: geofiles-vpn-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check upstream versions and local changes
+        id: change_check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_BUILD: ${{ github.event_name == 'workflow_dispatch' }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import urllib.request
+          from pathlib import Path
+
+          UPSTREAMS = {
+              "geosite": "Loyalsoldier/domain-list-custom",
+              "geoip": "Loyalsoldier/geoip",
+          }
+          INPUTS = {
+              "categories_sha256": "categories.txt",
+              "happ_config_sha256": "happ-config.json",
+          }
+
+          def sha256_file(filename):
+              path = Path(filename)
+              if not path.is_file() or path.stat().st_size == 0:
+                  raise RuntimeError(f"Required input is missing or empty: {filename}")
+              return hashlib.sha256(path.read_bytes()).hexdigest()
+
+          def latest_release(repository):
+              url = f"https://api.github.com/repos/{repository}/releases/latest"
+              headers = {
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "geofiles-vpn GitHub Actions",
+              }
+              token = os.environ.get("GH_TOKEN")
+              if token:
+                  headers["Authorization"] = f"Bearer {token}"
+              request = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  release = json.loads(response.read().decode("utf-8"))
+              tag = release.get("tag_name")
+              page = release.get("html_url")
+              if not tag or not page:
+                  raise RuntimeError(f"Incomplete latest release metadata: {repository}")
+              return tag, page, release
+
+          release_metadata = {}
+          for kind, repository in UPSTREAMS.items():
+              tag, _, release = latest_release(repository)
+              asset_name = f"{kind}.dat"
+              assets = [a for a in release.get("assets", []) if a.get("name") == asset_name]
+              if len(assets) != 1:
+                  raise RuntimeError(
+                      f"Expected exactly one {asset_name} asset in {repository} {tag}"
+                  )
+
+              # Derive URLs from repository + tag; do not persist URLs in build-state.json.
+              release_metadata[f"{kind}_tag"] = tag
+              release_metadata[f"{kind}_release_url"] = (
+                  f"https://github.com/{repository}/releases/tag/{tag}"
+              )
+              release_metadata[f"{kind}_download_url"] = (
+                  f"https://github.com/{repository}/releases/download/{tag}/{asset_name}"
+              )
+              print(f"{kind}: {repository} @ {tag}")
+
+          current_state = {
+              "geosite_tag": release_metadata["geosite_tag"],
+              "geoip_tag": release_metadata["geoip_tag"],
+          }
+          for key, filename in INPUTS.items():
+              current_state[key] = sha256_file(filename)
+
+          state_path = Path("build-state.json")
+          previous = {}
+          if state_path.is_file():
+              previous = json.loads(state_path.read_text(encoding="utf-8"))
+              if not isinstance(previous, dict):
+                  raise RuntimeError("build-state.json must contain a JSON object")
+
+          comparison_keys = (
+              "geosite_tag",
+              "geoip_tag",
+              "categories_sha256",
+              "happ_config_sha256",
+          )
+          force = os.environ.get("FORCE_BUILD", "false").lower() == "true"
+          changed = force or any(
+              previous.get(key) != current_state[key] for key in comparison_keys
+          )
+          reasons = []
+          if force:
+              reasons.append("manual workflow_dispatch (forced build)")
+          else:
+              for key in comparison_keys:
+                  if previous.get(key) != current_state[key]:
+                      reasons.append(f"{key} changed")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"changed={'true' if changed else 'false'}\n")
+              for key, value in release_metadata.items():
+                  output.write(f"{key}={value}\n")
+
+          Path("build-current-state.json").write_text(
+              json.dumps(current_state, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8"
+          )
+          if changed:
+              print("Build required: " + "; ".join(reasons))
+          else:
+              print("No changes detected. Release skipped.")
+          PY
+
+      - name: Resolve sources and build filtered geofiles
+        id: build_geofiles
+        if: steps.change_check.outputs.changed == 'true'
+        env:
+          GEOSITE_URL: ${{ steps.change_check.outputs.geosite_download_url }}
+          GEOIP_URL: ${{ steps.change_check.outputs.geoip_download_url }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+
+          def read_categories(filename):
+              path = Path(filename)
+              if not path.is_file() or path.stat().st_size == 0:
+                  raise RuntimeError(f"Category list is missing or empty: {filename}")
+              result = []
+              seen = set()
+              for raw in path.read_text(encoding="utf-8").splitlines():
+                  value = raw.strip().lower()
+                  if not value or value.startswith("#"):
+                      continue
+                  if value == "cn":
+                      raise RuntimeError(
+                          "Do not put 'cn' in categories.txt: it is retained in DAT files only"
+                      )
+                  if value not in seen:
+                      result.append(value)
+                      seen.add(value)
+              if not result:
+                  raise RuntimeError(f"No categories configured in {filename}")
+              return result
+
+          def read_varint(data, pos):
+              value = 0
+              shift = 0
+              while True:
+                  if pos >= len(data):
+                      raise ValueError("Unexpected end of data while reading varint")
+                  byte = data[pos]
+                  pos += 1
+                  value |= (byte & 0x7f) << shift
+                  if byte < 0x80:
+                      return value, pos
+                  shift += 7
+                  if shift >= 70:
+                      raise ValueError("Invalid varint: too many bytes")
+
+          def extract_category(message):
+              pos = 0
+              while pos < len(message):
+                  key, pos = read_varint(message, pos)
+                  field_number, wire_type = key >> 3, key & 7
+                  if field_number == 0:
+                      raise ValueError("Invalid protobuf field number 0")
+                  if wire_type == 0:
+                      _, pos = read_varint(message, pos)
+                  elif wire_type == 1:
+                      pos += 8
+                  elif wire_type == 2:
+                      size, pos = read_varint(message, pos)
+                      end = pos + size
+                      if end > len(message):
+                          raise ValueError("Nested protobuf field exceeds message")
+                      value = message[pos:end]
+                      pos = end
+                      if field_number == 1:
+                          try:
+                              return value.decode("utf-8").lower()
+                          except UnicodeDecodeError:
+                              pass
+                  elif wire_type == 5:
+                      pos += 4
+                  else:
+                      raise ValueError(f"Unsupported protobuf wire type: {wire_type}")
+                  if pos > len(message):
+                      raise ValueError("Protobuf field extends beyond message")
+              return None
+
+          def filter_dat(data, categories):
+              output = bytearray()
+              pos = 0
+              kept = 0
+              while pos < len(data):
+                  start = pos
+                  key, pos = read_varint(data, pos)
+                  if key >> 3 != 1 or key & 7 != 2:
+                      raise ValueError("Unexpected top-level GeoData protobuf structure")
+                  size, pos = read_varint(data, pos)
+                  end = pos + size
+                  if end > len(data):
+                      raise ValueError("Top-level protobuf message exceeds file")
+                  category = extract_category(data[pos:end])
+                  pos = end
+                  if category in categories:
+                      output.extend(data[start:pos])
+                      kept += 1
+              if not output:
+                  raise RuntimeError("Filtering produced an empty file; check categories and source")
+              return bytes(output), kept
+
+          def download(url):
+              if not url:
+                  raise RuntimeError("Missing pinned upstream download URL")
+              import urllib.request
+              request = urllib.request.Request(
+                  url, headers={"User-Agent": "geofiles-vpn GitHub Actions"}
+              )
+              with urllib.request.urlopen(request, timeout=120) as response:
+                  data = response.read()
+              if not data:
+                  raise RuntimeError(f"Downloaded source is empty: {url}")
+              return data
+
+          def write_checksum(filename):
+              path = Path(filename)
+              digest = hashlib.sha256(path.read_bytes()).hexdigest()
+              Path(filename + ".sha256sum").write_text(
+                  f"{digest}  {filename}\n", encoding="ascii"
+              )
+
+          geosite_categories = set(read_categories("categories.txt")) | {"cn"}
+          geoip_categories = {"private", "cn"}
+          sources = {
+              "geosite": (os.environ["GEOSITE_URL"], geosite_categories),
+              "geoip": (os.environ["GEOIP_URL"], geoip_categories),
+          }
+          for kind, (url, categories) in sources.items():
+              print(f"Downloading pinned {kind} source: {url}")
+              source = download(url)
+              filtered, count = filter_dat(source, categories)
+              filename = f"{kind}.dat"
+              Path(filename).write_bytes(filtered)
+              write_checksum(filename)
+              print(f"{filename}: kept {count} records ({len(source)} -> {len(filtered)} bytes)")
+          PY
+
+      - name: Verify geofiles and checksums
+        if: steps.change_check.outputs.changed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for file in geosite.dat geoip.dat; do
+            test -s "$file" || { echo "::error::$file is missing or empty"; exit 1; }
+            test -s "$file.sha256sum" || { echo "::error::$file.sha256sum is missing or empty"; exit 1; }
+            sha256sum --check "$file.sha256sum"
+          done
+
+      - name: Generate Happ config and deeplink
+        id: happ_config
+        if: steps.change_check.outputs.changed == 'true'
+        shell: bash
+        env:
+          RELEASE_TAG: geofiles-${{ github.run_id }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          python - <<'PY'
+          import base64
+          import hashlib
+          import json
+          import os
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          required_files = (
+              "geosite.dat", "geoip.dat", "geosite.dat.sha256sum",
+              "geoip.dat.sha256sum", "happ-config.json", "categories.txt",
+          )
+          for filename in required_files:
+              path = Path(filename)
+              if not path.is_file() or path.stat().st_size == 0:
+                  raise RuntimeError(f"Required input is missing or empty: {filename}")
+
+          for filename in ("geosite.dat", "geoip.dat"):
+              expected = Path(filename + ".sha256sum").read_text(encoding="ascii").split()[0]
+              actual = hashlib.sha256(Path(filename).read_bytes()).hexdigest()
+              if expected != actual:
+                  raise RuntimeError(f"SHA256 mismatch for {filename}")
+
+          release_tag = os.environ["RELEASE_TAG"]
+          repository = os.environ["REPOSITORY"]
+          if not release_tag or not repository:
+              raise RuntimeError("Release tag or repository name is missing")
+          release_base = f"https://github.com/{repository}/releases/download/{release_tag}"
+          config = json.loads(Path("happ-config.json").read_text(encoding="utf-8"))
+          if not isinstance(config, dict):
+              raise TypeError("happ-config.json must contain a JSON object")
+
+          placeholders = {
+              "Geoipurl": "__GEOIP_URL__",
+              "Geositeurl": "__GEOSITE_URL__",
+              "LastUpdated": "__LAST_UPDATED__",
+              "DirectSites": "__DIRECT_SITES__",
+          }
+          for key, placeholder in placeholders.items():
+              if config.get(key) != placeholder:
+                  raise ValueError(f"{key} in happ-config.json must be exactly {placeholder}")
+
+          direct_categories = []
+          seen = set()
+          for raw in Path("categories.txt").read_text(encoding="utf-8").splitlines():
+              category = raw.strip().lower()
+              if not category or category.startswith("#"):
+                  continue
+              if category == "cn":
+                  raise ValueError("cn is reserved for DAT files and cannot be routed in Happ")
+              if category not in seen:
+                  direct_categories.append(f"geosite:{category}")
+                  seen.add(category)
+          if not direct_categories:
+              raise RuntimeError("categories.txt produced an empty DirectSites list")
+
+          last_updated = str(int(datetime.now(timezone.utc).timestamp()))
+          config["Geoipurl"] = f"{release_base}/geoip.dat"
+          config["Geositeurl"] = f"{release_base}/geosite.dat"
+          config["LastUpdated"] = last_updated
+          config["DirectSites"] = direct_categories
+
+          # Guard fixed routing semantics: cn is never added to Happ rules.
+          if "geoip:cn" in config.get("DirectIp", []):
+              raise RuntimeError("geoip:cn must not be present in DirectIp")
+          if any(item in ("geosite:cn", "cn") for item in config["DirectSites"]):
+              raise RuntimeError("geosite:cn must not be present in DirectSites")
+          if config.get("DirectIp") != ["geoip:private"]:
+              raise RuntimeError("DirectIp must remain exactly ['geoip:private']")
+
+          Path("happ.json").write_text(
+              json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+          )
+          compact = json.dumps(config, ensure_ascii=False, separators=(",", ":"))
+          encoded = base64.b64encode(compact.encode("utf-8")).decode("ascii")
+          deeplink = "happ://routing/onadd/" + encoded + "\n"
+          Path("happ.deeplink").write_text(deeplink, encoding="utf-8")
+
+          parsed = json.loads(Path("happ.json").read_text(encoding="utf-8"))
+          prefix = "happ://routing/onadd/"
+          if not deeplink.startswith(prefix):
+              raise RuntimeError("Generated deeplink has an invalid prefix")
+          decoded = base64.b64decode(deeplink[len(prefix):].strip(), validate=True)
+          if json.loads(decoded.decode("utf-8")) != parsed:
+              raise RuntimeError("Deeplink payload differs from generated happ.json")
+          if parsed.get("Geoipurl") != f"{release_base}/geoip.dat":
+              raise RuntimeError("Geoipurl does not point to this release")
+          if parsed.get("Geositeurl") != f"{release_base}/geosite.dat":
+              raise RuntimeError("Geositeurl does not point to this release")
+          if parsed.get("LastUpdated") != last_updated:
+              raise RuntimeError("LastUpdated was not set correctly")
+          if parsed.get("DirectSites") != direct_categories:
+              raise RuntimeError("DirectSites does not match categories.txt")
+          if "geosite:cn" in parsed["DirectSites"] or "geoip:cn" in parsed["DirectIp"]:
+              raise RuntimeError("cn leaked into Happ routing rules")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"last_updated={last_updated}\n")
+              output.write(f"release_tag={release_tag}\n")
+              output.write(f"direct_sites_count={len(direct_categories)}\n")
+          print("Generated and validated happ.json and happ.deeplink")
+          print(f"DirectSites categories: {len(direct_categories)}")
+          print(f"LastUpdated (UTC): {last_updated}")
+          PY
+
+      - name: Verify all release assets
+        if: steps.change_check.outputs.changed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for file in geosite.dat geoip.dat geosite.dat.sha256sum geoip.dat.sha256sum happ.json happ.deeplink; do
+            test -s "$file" || { echo "::error::Release asset is missing or empty: $file"; exit 1; }
+          done
+          python - <<'PY'
+          import base64, json
+          from pathlib import Path
+          config = json.loads(Path("happ.json").read_text(encoding="utf-8"))
+          deeplink = Path("happ.deeplink").read_text(encoding="utf-8").strip()
+          prefix = "happ://routing/onadd/"
+          if not deeplink.startswith(prefix):
+              raise SystemExit("Invalid Happ deeplink prefix")
+          payload = base64.b64decode(deeplink[len(prefix):], validate=True)
+          if json.loads(payload.decode("utf-8")) != config:
+              raise SystemExit("Happ deeplink payload does not match happ.json")
+          if "geosite:cn" in config.get("DirectSites", []):
+              raise SystemExit("cn must not appear in DirectSites")
+          if "geoip:cn" in config.get("DirectIp", []):
+              raise SystemExit("cn must not appear in DirectIp")
+          print("All six release assets passed pre-publication checks.")
+          PY
+
+      - name: Publish GitHub Release
+        if: steps.change_check.outputs.changed == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.happ_config.outputs.release_tag }}
+          name: GeoFiles ${{ steps.happ_config.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          make_latest: true
+          body: |
+            ## Источники
+
+            - [Loyalsoldier/domain-list-custom ${{ steps.change_check.outputs.geosite_tag }}](${{ steps.change_check.outputs.geosite_release_url }}) — источник `geosite.dat`.
+            - [Loyalsoldier/geoip ${{ steps.change_check.outputs.geoip_tag }}](${{ steps.change_check.outputs.geoip_release_url }}) — источник `geoip.dat`.
+
+            ## Фильтрация DAT
+
+            - `geosite.dat`: категории из `categories.txt` и обязательная `cn`.
+            - `geoip.dat`: обязательные `private` и `cn`.
+            - `cn` хранится только в DAT и не используется в правилах маршрутизации Happ.
+
+            ## Маршрутизация Happ
+
+            - Профиль: **R.I.P. Whitelist**.
+            - Режим: глобальный прокси; DIRECT geosite-категории генерируются из `categories.txt`.
+            - DIRECT IP: `geoip:private`.
+            - PROXY/BLOCK: отдельные списки пусты; остальной трафик использует глобальный прокси.
+            - DNS: Remote DoH `8.8.8.8`; Domestic DoH `77.88.8.8`.
+            - LastUpdated (UTC): `${{ steps.happ_config.outputs.last_updated }}`.
+
+            Для автообновления Happ используй постоянный адрес:
+            `https://github.com/${{ github.repository }}/releases/latest/download/happ.json`
+          files: |
+            geosite.dat
+            geoip.dat
+            geosite.dat.sha256sum
+            geoip.dat.sha256sum
+            happ.json
+            happ.deeplink
+
+      - name: Update build state after successful release
+        if: steps.change_check.outputs.changed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp build-current-state.json build-state.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add build-state.json
+          if git diff --cached --quiet; then
+            echo "Build state is already up to date."
+          else
+            git commit -m "chore: update successful build state [skip ci]"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
