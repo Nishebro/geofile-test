@@ -547,6 +547,7 @@ jobs:
           PY
 
       - name: Publish GitHub Release
+        id: create_release
         if: steps.change_check.outputs.changed == 'true'
         uses: softprops/action-gh-release@v2
         with:
@@ -567,18 +568,19 @@ jobs:
         if: steps.change_check.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ steps.happ_config.outputs.release_tag }}
+          RELEASE_ID: ${{ steps.create_release.outputs.id }}
           REPOSITORY: ${{ github.repository }}
         shell: bash
         run: |
           python - <<'PY'
           import json
           import os
-          import urllib.parse
           import urllib.request
 
           repository = os.environ["REPOSITORY"]
-          tag = urllib.parse.quote(os.environ["RELEASE_TAG"], safe="")
+          release_id = os.environ["RELEASE_ID"]
+          if not release_id:
+              raise RuntimeError("softprops/action-gh-release did not return a Release ID.")
           headers = {
               "Accept": "application/vnd.github+json",
               "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
@@ -594,7 +596,7 @@ jobs:
                   raw = response.read()
                   return json.loads(raw.decode("utf-8")) if raw else {}
 
-          release = api("GET", f"{base}/releases/tags/{tag}")
+          release = api("GET", f"{base}/releases/{release_id}")
           if not release.get("draft"):
               raise RuntimeError("Expected a draft Release before publication.")
           expected = {
@@ -625,6 +627,7 @@ jobs:
         if: failure() && steps.change_check.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ steps.create_release.outputs.id }}
           RELEASE_TAG: ${{ steps.happ_config.outputs.release_tag }}
           REPOSITORY: ${{ github.repository }}
         shell: bash
@@ -636,7 +639,11 @@ jobs:
           import urllib.parse
           import urllib.request
 
+          release_id = os.environ.get("RELEASE_ID", "")
           release_tag = os.environ.get("RELEASE_TAG", "")
+          if not release_id:
+              print("No Release ID returned by the create step; nothing to clean up.")
+              raise SystemExit(0)
           if not release_tag:
               print("No generated release tag; nothing to clean up.")
               raise SystemExit(0)
@@ -659,8 +666,7 @@ jobs:
                       return None
                   raise
 
-          tag = urllib.parse.quote(release_tag, safe="")
-          release = request("GET", f"{base}/releases/tags/{tag}")
+          release = request("GET", f"{base}/releases/{release_id}")
           if not release:
               print("No Release found; nothing to clean up.")
               raise SystemExit(0)
