@@ -543,7 +543,7 @@ jobs:
               "",
               f"[Ссылка для автообновления Happ](https://github.com/{os.environ['REPOSITORY']}/releases/latest/download/happ.json)",
           ]
-          Path("release-body.md").write_text("\\n".join(lines) + "\\n", encoding="utf-8")
+          Path("release-body.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
           PY
 
       - name: Publish GitHub Release
