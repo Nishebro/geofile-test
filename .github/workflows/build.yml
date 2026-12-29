@@ -110,19 +110,58 @@ jobs:
               "happ_config_sha256",
           )
           force = os.environ.get("FORCE_BUILD", "false").lower() == "true"
-          changed = force or any(
+          state_signature = hashlib.sha256(
+              json.dumps(current_state, sort_keys=True, separators=(",", ":")).encode("utf-8")
+          ).hexdigest()
+          state_changed = any(
               previous.get(key) != current_state[key] for key in comparison_keys
           )
+          reconciled = False
+
+          # Recover if a Release was published but the state commit failed.
+          if state_changed and not force:
+              releases_url = "https://api.github.com/repos/" + os.environ["GITHUB_REPOSITORY"] + "/releases?per_page=100"
+              headers = {
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "geofiles-vpn GitHub Actions",
+              }
+              token = os.environ.get("GH_TOKEN")
+              if token:
+                  headers["Authorization"] = f"Bearer {token}"
+              request = urllib.request.Request(releases_url, headers=headers)
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  published_releases = json.loads(response.read().decode("utf-8"))
+              marker = f"<!-- geofiles-build-state:{state_signature} -->"
+              expected_assets = {
+                  "geosite.dat", "geoip.dat", "geosite.dat.sha256sum",
+                  "geoip.dat.sha256sum", "happ.json", "happ.deeplink",
+              }
+              for release in published_releases:
+                  if release.get("draft") or marker not in (release.get("body") or ""):
+                      continue
+                  actual_assets = {
+                      asset.get("name") for asset in release.get("assets", [])
+                      if int(asset.get("size") or 0) > 0
+                  }
+                  if expected_assets.issubset(actual_assets):
+                      reconciled = True
+                      break
+
+          changed = force or (state_changed and not reconciled)
           reasons = []
           if force:
               reasons.append("manual workflow_dispatch (forced build)")
-          else:
+          elif reconciled:
+              reasons.append("matching published Release found; build state will be repaired")
+          elif changed:
               for key in comparison_keys:
                   if previous.get(key) != current_state[key]:
                       reasons.append(f"{key} changed")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               output.write(f"changed={'true' if changed else 'false'}\n")
+              output.write(f"reconciled={str(reconciled).lower()}\n")
               for key, value in release_metadata.items():
                   output.write(f"{key}={value}\n")
 
@@ -132,6 +171,8 @@ jobs:
           )
           if changed:
               print("Build required: " + "; ".join(reasons))
+          elif reconciled:
+              print("Matching Release found. Build state will be repaired; no new Release needed.")
           else:
               print("No changes detected. Release skipped.")
           PY
@@ -483,48 +524,26 @@ jobs:
           import os
           from pathlib import Path
 
-          report = json.loads(Path("geosite-filter-report.json").read_text(encoding="utf-8"))
-          missing = report.get("missing_categories", [])
+          current_state = json.loads(Path("build-current-state.json").read_text(encoding="utf-8"))
+          state_signature = __import__("hashlib").sha256(
+              json.dumps(current_state, sort_keys=True, separators=(",", ":")).encode("utf-8")
+          ).hexdigest()
           lines = [
+              f"<!-- geofiles-build-state:{state_signature} -->",
               "## Источники",
               "",
               f"- [Loyalsoldier/domain-list-custom {os.environ['GEOSITE_TAG']}]({os.environ['GEOSITE_RELEASE_URL']}) — источник `geosite.dat`.",
               f"- [Loyalsoldier/geoip {os.environ['GEOIP_TAG']}]({os.environ['GEOIP_RELEASE_URL']}) — источник `geoip.dat`.",
               "",
-              "## Фильтрация DAT",
+              "## Маршрутизация",
               "",
-              "- `geosite.dat`: найденные категории из `categories.txt` и обязательная `cn`.",
-              "- `geoip.dat`: обязательные `private` и `cn`.",
-              "- Сопоставление категорий выполняется без учёта регистра.",
-              "- `cn` хранится только в DAT и не используется в правилах маршрутизации Happ.",
-              "",
-              "## Маршрутизация Happ",
-              "",
-              "- Профиль: **R.I.P. Whitelist**.",
-              "- Режим: глобальный прокси; DIRECT geosite-категории формируются только из категорий, фактически включённых в `geosite.dat`.",
-              "- DIRECT IP: `geoip:private`.",
-              "- PROXY/BLOCK: отдельные списки пусты; остальной трафик использует глобальный прокси.",
-              "- DNS: Remote DoH `8.8.8.8`; Domestic DoH `77.88.8.8`.",
               f"- LastUpdated (UTC): `{os.environ['LAST_UPDATED']}`.",
-          ]
-          if missing:
-              lines.extend([
-                  "",
-                  "## Категории из categories.txt, не найденные в upstream geosite",
-                  "",
-              ])
-              lines.extend(f"- `{category}`" for category in missing)
-              lines.extend([
-                  "",
-                  "Эти категории не включены в `geosite.dat` и не добавлены в `DirectSites` Happ.",
-              ])
-
-          lines.extend([
               "",
-              "Для автообновления Happ используй постоянный адрес:",
-              f"`https://github.com/{os.environ['REPOSITORY']}/releases/latest/download/happ.json`",
-          ])
-          Path("release-body.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+              "## Автообновление Happ",
+              "",
+              f"[Ссылка для автообновления Happ](https://github.com/{os.environ['REPOSITORY']}/releases/latest/download/happ.json)",
+          ]
+          Path("release-body.md").write_text("\\n".join(lines) + "\\n", encoding="utf-8")
           PY
 
       - name: Publish GitHub Release
@@ -534,7 +553,7 @@ jobs:
           tag_name: ${{ steps.happ_config.outputs.release_tag }}
           name: GeoFiles ${{ steps.happ_config.outputs.release_tag }}
           target_commitish: ${{ github.sha }}
-          make_latest: true
+          draft: true
           body_path: release-body.md
           files: |
             geosite.dat
@@ -544,8 +563,118 @@ jobs:
             happ.json
             happ.deeplink
 
-      - name: Update build state after successful release
+      - name: Verify uploaded assets and publish Release
         if: steps.change_check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.happ_config.outputs.release_tag }}
+          REPOSITORY: ${{ github.repository }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import urllib.parse
+          import urllib.request
+
+          repository = os.environ["REPOSITORY"]
+          tag = urllib.parse.quote(os.environ["RELEASE_TAG"], safe="")
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "geofiles-vpn GitHub Actions",
+          }
+          base = f"https://api.github.com/repos/{repository}"
+
+          def api(method, url, payload=None):
+              data = None if payload is None else json.dumps(payload).encode("utf-8")
+              request = urllib.request.Request(url, data=data, headers=headers, method=method)
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  raw = response.read()
+                  return json.loads(raw.decode("utf-8")) if raw else {}
+
+          release = api("GET", f"{base}/releases/tags/{tag}")
+          if not release.get("draft"):
+              raise RuntimeError("Expected a draft Release before publication.")
+          expected = {
+              "geosite.dat", "geoip.dat", "geosite.dat.sha256sum",
+              "geoip.dat.sha256sum", "happ.json", "happ.deeplink",
+          }
+          assets = release.get("assets", [])
+          names = [asset.get("name") for asset in assets]
+          missing = sorted(expected - set(names))
+          empty = sorted(name for name in expected if name in names and
+                         int(next(a for a in assets if a.get("name") == name).get("size") or 0) <= 0)
+          duplicates = sorted(name for name in expected if names.count(name) != 1)
+          if missing or empty or duplicates:
+              raise RuntimeError(
+                  f"Release asset verification failed: missing={missing}, empty={empty}, duplicates={duplicates}"
+              )
+
+          published = api("PATCH", f"{base}/releases/{release['id']}", {
+              "draft": False,
+              "make_latest": "true",
+          })
+          if published.get("draft"):
+              raise RuntimeError("GitHub API did not publish the Release.")
+          print(f"Published verified Release {published.get('html_url')}")
+          PY
+
+      - name: Remove incomplete draft Release after failure
+        if: failure() && steps.change_check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.happ_config.outputs.release_tag }}
+          REPOSITORY: ${{ github.repository }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          release_tag = os.environ.get("RELEASE_TAG", "")
+          if not release_tag:
+              print("No generated release tag; nothing to clean up.")
+              raise SystemExit(0)
+          base = f"https://api.github.com/repos/{os.environ['REPOSITORY']}"
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "geofiles-vpn GitHub Actions",
+          }
+
+          def request(method, url):
+              req = urllib.request.Request(url, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as response:
+                      raw = response.read()
+                      return json.loads(raw.decode("utf-8")) if raw else {}
+              except urllib.error.HTTPError as error:
+                  if error.code == 404:
+                      return None
+                  raise
+
+          tag = urllib.parse.quote(release_tag, safe="")
+          release = request("GET", f"{base}/releases/tags/{tag}")
+          if not release:
+              print("No Release found; nothing to clean up.")
+              raise SystemExit(0)
+          if not release.get("draft"):
+              print("Release is already published; cleanup will not touch it.")
+              raise SystemExit(0)
+          request("DELETE", f"{base}/releases/{release['id']}")
+          ref = urllib.parse.quote(release_tag, safe="")
+          request("DELETE", f"{base}/git/refs/tags/{ref}")
+          print(f"Removed incomplete draft Release and run-specific tag {release_tag}")
+          PY
+
+      - name: Update build state after successful release or recovery
+        if: steps.change_check.outputs.changed == 'true' || steps.change_check.outputs.reconciled == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -557,5 +686,17 @@ jobs:
             echo "Build state is already up to date."
           else
             git commit -m "chore: update successful build state [skip ci]"
-            git push origin "HEAD:${GITHUB_REF_NAME}"
+            pushed=false
+            for attempt in 1 2 3; do
+              if git push origin "HEAD:${GITHUB_REF_NAME}"; then
+                pushed=true
+                break
+              fi
+              echo "State push attempt ${attempt} failed; retrying..."
+              sleep $((attempt * 5))
+            done
+            if [ "$pushed" != "true" ]; then
+              echo "::error::Release is published, but build-state.json could not be pushed. The next scheduled run will reconcile from the published Release."
+              exit 1
+            fi
           fi
